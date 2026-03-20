@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>多重対応分析 (MCA)</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+:root {
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --bg: #f8fafc;
+  --card: #ffffff;
+  --border: #e2e8f0;
+  --text: #1e293b;
+  --text-muted: #64748b;
+  --success: #10b981;
+  --danger: #ef4444;
+  --radius: 8px;
+  --shadow: 0 1px 3px rgba(0,0,0,0.08), 0 1px 2px rgba(0,0,0,0.06);
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans JP", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.6;
+}
+
+.header {
+  background: linear-gradient(135deg, var(--primary), #7c3aed);
+  color: white;
+  padding: 16px 24px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-shadow: 0 2px 8px rgba(37,99,235,0.3);
+}
+
+.header h1 { font-size: 1.3rem; font-weight: 600; }
+.header small { opacity: 0.85; font-size: 0.85rem; }
+
+.container {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 20px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: 380px 1fr;
+  gap: 20px;
+}
+
+@media (max-width: 900px) {
+  .grid { grid-template-columns: 1fr; }
+}
+
+.card {
+  background: var(--card);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  padding: 20px;
+}
+
+.card h2 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 2px solid var(--border);
+}
+
+.form-group { margin-bottom: 14px; }
+
+.form-group label {
+  display: block;
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px;
+  font-family: "Consolas", "Monaco", monospace;
+  font-size: 0.82rem;
+  resize: vertical;
+  min-height: 160px;
+  transition: border-color 0.2s;
+}
+
+textarea:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px rgba(37,99,235,0.1);
+}
+
+select, input[type="number"] {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 0.9rem;
+  background: white;
+  transition: border-color 0.2s;
+}
+
+select:focus, input[type="number"]:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+
+.btn-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn {
+  padding: 9px 18px;
+  border: none;
+  border-radius: var(--radius);
+  font-size: 0.9rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn:active { transform: scale(0.97); }
+
+.btn-primary {
+  background: var(--primary);
+  color: white;
+}
+.btn-primary:hover { background: var(--primary-hover); }
+.btn-primary:disabled {
+  background: #93c5fd;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  background: #f1f5f9;
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+.btn-secondary:hover { background: #e2e8f0; }
+
+.btn-sm {
+  padding: 5px 12px;
+  font-size: 0.8rem;
+}
+
+.file-upload {
+  position: relative;
+  display: inline-block;
+}
+
+.file-upload input[type="file"] {
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+  top: 0;
+  left: 0;
+}
+
+.column-selector {
+  max-height: 150px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px;
+  display: none;
+}
+
+.column-selector label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  font-size: 0.85rem;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.column-selector input[type="checkbox"] {
+  accent-color: var(--primary);
+}
+
+.status {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  font-size: 0.85rem;
+  display: none;
+}
+
+.status.error {
+  display: block;
+  background: #fef2f2;
+  color: var(--danger);
+  border: 1px solid #fecaca;
+}
+
+.status.success {
+  display: block;
+  background: #f0fdf4;
+  color: var(--success);
+  border: 1px solid #bbf7d0;
+}
+
+.status.loading {
+  display: block;
+  background: #eff6ff;
+  color: var(--primary);
+  border: 1px solid #bfdbfe;
+}
+
+/* Results */
+.results-area { display: none; }
+.results-area.visible { display: block; }
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 16px;
+  border-bottom: 2px solid var(--border);
+  padding-bottom: 0;
+}
+
+.tab {
+  padding: 8px 16px;
+  border: none;
+  background: none;
+  font-size: 0.9rem;
+  cursor: pointer;
+  color: var(--text-muted);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -2px;
+  transition: all 0.15s;
+}
+
+.tab.active {
+  color: var(--primary);
+  border-bottom-color: var(--primary);
+  font-weight: 500;
+}
+
+.tab:hover { color: var(--text); }
+
+.tab-content { display: none; }
+.tab-content.active { display: block; }
+
+#mca-plot {
+  width: 100%;
+  min-height: 550px;
+  border-radius: var(--radius);
+}
+
+.stats-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.stats-table th, .stats-table td {
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+.stats-table th {
+  background: #f8fafc;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.stats-table tr:hover { background: #f8fafc; }
+
+.dim-controls {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  background: #f8fafc;
+  border-radius: var(--radius);
+}
+
+.dim-controls label {
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.dim-controls select {
+  width: auto;
+  min-width: 100px;
+}
+
+.toggle-group {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.toggle-btn {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  background: white;
+  border-radius: var(--radius);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.toggle-btn.active {
+  background: var(--primary);
+  color: white;
+  border-color: var(--primary);
+}
+
+.spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(37,99,235,0.3);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin 0.6s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.drop-zone {
+  border: 2px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  transition: all 0.2s;
+  margin-bottom: 10px;
+}
+
+.drop-zone.dragover {
+  border-color: var(--primary);
+  background: #eff6ff;
+  color: var(--primary);
+}
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div>
+    <h1>多重対応分析 (MCA)</h1>
+    <small>Multiple Correspondence Analysis — インタラクティブ可視化ツール</small>
+  </div>
+</div>
+
+<div class="container">
+<div class="grid">
+
+<!-- Left Panel: Input -->
+<div>
+  <div class="card">
+    <h2>データ入力</h2>
+
+    <div class="drop-zone" id="dropZone">
+      CSVファイルをここにドラッグ＆ドロップ
+      <div class="file-upload" style="margin-top:8px">
+        <button class="btn btn-secondary btn-sm">ファイルを選択</button>
+        <input type="file" id="fileInput" accept=".csv,.tsv,.txt">
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>データを貼り付け（ヘッダー行を含む）</label>
+      <textarea id="dataInput" placeholder="性別,年代,飲料,運動習慣&#10;男性,20代,コーヒー,毎日&#10;女性,30代,紅茶,週3回&#10;..."></textarea>
+    </div>
+
+    <div class="form-group">
+      <div style="display:flex; gap:10px;">
+        <div style="flex:1">
+          <label>区切り文字</label>
+          <select id="separator">
+            <option value="comma">カンマ (,)</option>
+            <option value="tab">タブ</option>
+            <option value="semicolon">セミコロン (;)</option>
+            <option value="space">スペース</option>
+          </select>
+        </div>
+        <div style="flex:1">
+          <label>次元数</label>
+          <input type="number" id="nComponents" value="5" min="2" max="20">
+        </div>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label>分析する列（データ読込後に選択可能）</label>
+      <div class="column-selector" id="columnSelector"></div>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn btn-primary" id="analyzeBtn" onclick="analyze()">分析実行</button>
+      <button class="btn btn-secondary" onclick="loadSample()">サンプルデータ</button>
+      <button class="btn btn-secondary" onclick="clearAll()">クリア</button>
+    </div>
+
+    <div class="status" id="status"></div>
+  </div>
+</div>
+
+<!-- Right Panel: Results -->
+<div>
+  <div class="card results-area" id="resultsArea">
+    <h2>分析結果</h2>
+
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('plot')">散布図</button>
+      <button class="tab" onclick="switchTab('eigenvalues')">固有値</button>
+      <button class="tab" onclick="switchTab('contributions')">寄与度</button>
+      <button class="tab" onclick="switchTab('coordinates')">座標</button>
+    </div>
+
+    <!-- Scatter Plot -->
+    <div class="tab-content active" id="tab-plot">
+      <div class="dim-controls">
+        <label>X軸:</label>
+        <select id="dimX" onchange="updatePlot()"></select>
+        <label>Y軸:</label>
+        <select id="dimY" onchange="updatePlot()"></select>
+        <div class="toggle-group">
+          <button class="toggle-btn active" id="toggleRows" onclick="toggleLayer('rows')">個体</button>
+          <button class="toggle-btn active" id="toggleCols" onclick="toggleLayer('cols')">カテゴリ</button>
+        </div>
+      </div>
+      <div id="mca-plot"></div>
+    </div>
+
+    <!-- Eigenvalues -->
+    <div class="tab-content" id="tab-eigenvalues">
+      <div id="eigen-plot" style="width:100%;min-height:400px;"></div>
+      <div style="overflow-x:auto;margin-top:16px;">
+        <table class="stats-table" id="eigenTable"></table>
+      </div>
+    </div>
+
+    <!-- Contributions -->
+    <div class="tab-content" id="tab-contributions">
+      <div id="contrib-plot" style="width:100%;min-height:400px;"></div>
+      <div style="overflow-x:auto;margin-top:16px;">
+        <table class="stats-table" id="contribTable"></table>
+      </div>
+    </div>
+
+    <!-- Coordinates -->
+    <div class="tab-content" id="tab-coordinates">
+      <div style="overflow-x:auto;">
+        <h3 style="font-size:0.9rem;margin-bottom:8px;color:var(--text-muted);">カテゴリ座標</h3>
+        <table class="stats-table" id="colCoordsTable"></table>
+      </div>
+      <div style="overflow-x:auto;margin-top:20px;">
+        <h3 style="font-size:0.9rem;margin-bottom:8px;color:var(--text-muted);">個体座標</h3>
+        <table class="stats-table" id="rowCoordsTable"></table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Placeholder when no results -->
+  <div class="card" id="placeholder" style="text-align:center;padding:60px 20px;">
+    <div style="font-size:2.5rem;margin-bottom:12px;opacity:0.3;">📊</div>
+    <p style="color:var(--text-muted);font-size:0.95rem;">左パネルにデータを入力して「分析実行」をクリックしてください</p>
+    <p style="color:var(--text-muted);font-size:0.85rem;margin-top:8px;">または「サンプルデータ」で試すことができます</p>
+  </div>
+</div>
+
+</div>
+</div>
+
+<script>
+let mcaResult = null;
+let showRows = true;
+let showCols = true;
+
+// Category color palette
+const COLORS = [
+  '#2563eb','#dc2626','#059669','#d97706','#7c3aed',
+  '#db2777','#0891b2','#65a30d','#c2410c','#4f46e5',
+  '#0d9488','#b91c1c','#4338ca','#15803d','#a21caf'
+];
+
+/* ---- File & Drag-Drop ---- */
+const dropZone = document.getElementById('dropZone');
+const fileInput = document.getElementById('fileInput');
+
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+dropZone.addEventListener('drop', e => {
+  e.preventDefault();
+  dropZone.classList.remove('dragover');
+  if (e.dataTransfer.files.length) handleFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener('change', e => { if (e.target.files.length) handleFile(e.target.files[0]); });
+
+function handleFile(file) {
+  const reader = new FileReader();
+  reader.onload = e => {
+    document.getElementById('dataInput').value = e.target.result;
+    detectSeparator(e.target.result);
+    updateColumnSelector();
+  };
+  reader.readAsText(file);
+}
+
+function detectSeparator(text) {
+  const firstLine = text.split('\n')[0];
+  if (firstLine.includes('\t')) document.getElementById('separator').value = 'tab';
+  else if (firstLine.includes(';')) document.getElementById('separator').value = 'semicolon';
+  else document.getElementById('separator').value = 'comma';
+}
+
+/* ---- Column Selector ---- */
+function updateColumnSelector() {
+  const text = document.getElementById('dataInput').value.trim();
+  if (!text) return;
+  const sep = document.getElementById('separator').value;
+  const sepChar = { comma: ',', tab: '\t', semicolon: ';', space: /\s+/ }[sep];
+  const firstLine = text.split('\n')[0];
+  const cols = typeof sepChar === 'string' ? firstLine.split(sepChar) : firstLine.split(sepChar);
+  const selector = document.getElementById('columnSelector');
+  selector.innerHTML = '';
+  selector.style.display = 'block';
+  cols.forEach((col, i) => {
+    const name = col.trim();
+    const lbl = document.createElement('label');
+    lbl.innerHTML = `<input type="checkbox" value="${name}" checked> ${name}`;
+    selector.appendChild(lbl);
+  });
+}
+
+document.getElementById('dataInput').addEventListener('input', () => {
+  clearTimeout(window._colTimer);
+  window._colTimer = setTimeout(updateColumnSelector, 500);
+});
+document.getElementById('separator').addEventListener('change', updateColumnSelector);
+
+/* ---- Analyze ---- */
+async function analyze() {
+  const text = document.getElementById('dataInput').value.trim();
+  if (!text) { setStatus('データを入力してください。', 'error'); return; }
+
+  const separator = document.getElementById('separator').value;
+  const nComponents = parseInt(document.getElementById('nComponents').value) || 5;
+
+  const checkboxes = document.querySelectorAll('#columnSelector input[type="checkbox"]');
+  let columns = [];
+  checkboxes.forEach(cb => { if (cb.checked) columns.push(cb.value); });
+  if (columns.length === 0) columns = null;
+
+  const btn = document.getElementById('analyzeBtn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> 解析中...';
+  setStatus('解析を実行しています...', 'loading');
+
+  try {
+    const resp = await fetch('/api/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, separator, n_components: nComponents, columns })
+    });
+    const data = await resp.json();
+    if (data.error) { setStatus(data.error, 'error'); return; }
+
+    mcaResult = data;
+    setStatus(`解析完了: ${data.shape[0]}行 × ${data.shape[1]}列, ${data.n_components}次元`, 'success');
+    showResults();
+  } catch (e) {
+    setStatus('通信エラー: ' + e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = '分析実行';
+  }
+}
+
+/* ---- Display Results ---- */
+function showResults() {
+  document.getElementById('resultsArea').classList.add('visible');
+  document.getElementById('placeholder').style.display = 'none';
+
+  // Set dimension selectors
+  const dimX = document.getElementById('dimX');
+  const dimY = document.getElementById('dimY');
+  dimX.innerHTML = '';
+  dimY.innerHTML = '';
+  for (let i = 1; i <= mcaResult.n_components; i++) {
+    const pct = mcaResult.explained_inertia[i - 1]?.toFixed(1) || '?';
+    const opt1 = new Option(`Dim${i} (${pct}%)`, i);
+    const opt2 = new Option(`Dim${i} (${pct}%)`, i);
+    dimX.appendChild(opt1);
+    dimY.appendChild(opt2);
+  }
+  dimX.value = 1;
+  dimY.value = 2;
+
+  updatePlot();
+  renderEigenvalues();
+  renderContributions();
+  renderCoordinates();
+  switchTab('plot');
+}
+
+function updatePlot() {
+  if (!mcaResult) return;
+  const dx = 'Dim' + document.getElementById('dimX').value;
+  const dy = 'Dim' + document.getElementById('dimY').value;
+  const dxIdx = parseInt(document.getElementById('dimX').value) - 1;
+  const dyIdx = parseInt(document.getElementById('dimY').value) - 1;
+
+  const traces = [];
+
+  // Row points
+  if (showRows) {
+    traces.push({
+      x: mcaResult.row_points.map(p => p[dx]),
+      y: mcaResult.row_points.map(p => p[dy]),
+      text: mcaResult.row_points.map(p => p.label),
+      mode: 'markers',
+      type: 'scatter',
+      name: '個体',
+      marker: { size: 6, color: '#94a3b8', opacity: 0.6 },
+      hovertemplate: '<b>%{text}</b><br>%{xaxis.title.text}: %{x:.3f}<br>%{yaxis.title.text}: %{y:.3f}<extra></extra>'
+    });
+  }
+
+  // Column points - group by variable
+  if (showCols) {
+    const groups = {};
+    mcaResult.col_points.forEach(p => {
+      // label format: "variable__category" from prince (double underscore)
+      const sepIdx = p.label.indexOf('__');
+      const variable = sepIdx > 0 ? p.label.substring(0, sepIdx) : 'other';
+      if (!groups[variable]) groups[variable] = [];
+      groups[variable].push(p);
+    });
+
+    Object.entries(groups).forEach(([variable, points], i) => {
+      const color = COLORS[i % COLORS.length];
+      traces.push({
+        x: points.map(p => p[dx]),
+        y: points.map(p => p[dy]),
+        text: points.map(p => p.label),
+        mode: 'markers+text',
+        type: 'scatter',
+        name: variable,
+        marker: { size: 12, color: color, symbol: 'diamond', line: { width: 1, color: 'white' } },
+        textposition: 'top center',
+        textfont: { size: 11, color: color, family: 'sans-serif' },
+        hovertemplate: '<b>%{text}</b><br>%{xaxis.title.text}: %{x:.3f}<br>%{yaxis.title.text}: %{y:.3f}<extra>' + variable + '</extra>'
+      });
+    });
+  }
+
+  const pctX = mcaResult.explained_inertia[dxIdx]?.toFixed(1) || '?';
+  const pctY = mcaResult.explained_inertia[dyIdx]?.toFixed(1) || '?';
+
+  const layout = {
+    xaxis: {
+      title: `Dim${dxIdx + 1} (${pctX}%)`,
+      zeroline: true, zerolinecolor: '#cbd5e1', zerolinewidth: 1,
+      gridcolor: '#f1f5f9'
+    },
+    yaxis: {
+      title: `Dim${dyIdx + 1} (${pctY}%)`,
+      zeroline: true, zerolinecolor: '#cbd5e1', zerolinewidth: 1,
+      gridcolor: '#f1f5f9'
+    },
+    plot_bgcolor: 'white',
+    paper_bgcolor: 'white',
+    margin: { l: 60, r: 20, t: 30, b: 60 },
+    legend: { orientation: 'h', y: -0.15, x: 0.5, xanchor: 'center' },
+    hovermode: 'closest',
+    dragmode: 'zoom'
+  };
+
+  Plotly.newPlot('mca-plot', traces, layout, {
+    responsive: true,
+    displayModeBar: true,
+    modeBarButtonsToRemove: ['lasso2d', 'select2d'],
+    displaylogo: false
+  });
+}
+
+function toggleLayer(layer) {
+  if (layer === 'rows') {
+    showRows = !showRows;
+    document.getElementById('toggleRows').classList.toggle('active', showRows);
+  } else {
+    showCols = !showCols;
+    document.getElementById('toggleCols').classList.toggle('active', showCols);
+  }
+  updatePlot();
+}
+
+function renderEigenvalues() {
+  const eigen = mcaResult.eigenvalues;
+  const inertia = mcaResult.explained_inertia;
+  const cumInertia = inertia.reduce((acc, v) => { acc.push((acc.length ? acc[acc.length - 1] : 0) + v); return acc; }, []);
+
+  // Bar + line chart
+  Plotly.newPlot('eigen-plot', [
+    {
+      x: eigen.map((_, i) => `Dim${i + 1}`),
+      y: inertia,
+      type: 'bar',
+      name: '寄与率 (%)',
+      marker: { color: '#2563eb', opacity: 0.7 }
+    },
+    {
+      x: eigen.map((_, i) => `Dim${i + 1}`),
+      y: cumInertia,
+      type: 'scatter',
+      mode: 'lines+markers',
+      name: '累積寄与率 (%)',
+      yaxis: 'y2',
+      line: { color: '#dc2626', width: 2 },
+      marker: { size: 6, color: '#dc2626' }
+    }
+  ], {
+    yaxis: { title: '寄与率 (%)', gridcolor: '#f1f5f9' },
+    yaxis2: { title: '累積寄与率 (%)', overlaying: 'y', side: 'right', range: [0, 105] },
+    plot_bgcolor: 'white',
+    paper_bgcolor: 'white',
+    margin: { l: 60, r: 60, t: 20, b: 50 },
+    legend: { orientation: 'h', y: -0.2, x: 0.5, xanchor: 'center' },
+    barmode: 'group'
+  }, { responsive: true, displaylogo: false });
+
+  // Table
+  let html = '<thead><tr><th>次元</th><th>固有値</th><th>寄与率 (%)</th><th>累積寄与率 (%)</th></tr></thead><tbody>';
+  eigen.forEach((ev, i) => {
+    html += `<tr><td>Dim${i + 1}</td><td>${ev.toFixed(4)}</td><td>${inertia[i].toFixed(2)}</td><td>${cumInertia[i].toFixed(2)}</td></tr>`;
+  });
+  html += '</tbody>';
+  document.getElementById('eigenTable').innerHTML = html;
+}
+
+function renderContributions() {
+  if (!mcaResult.contributions) {
+    document.getElementById('contribTable').innerHTML = '<tr><td>寄与度データなし</td></tr>';
+    return;
+  }
+
+  const contrib = mcaResult.contributions;
+  const dims = Object.keys(contrib[0]).filter(k => k.startsWith('Dim'));
+
+  // Contribution bar chart for Dim1 & Dim2
+  const dim1Key = dims[0] || 'Dim1';
+  const labels = contrib.map(c => c.index || c.label || '?');
+  const vals1 = contrib.map(c => c[dim1Key] || 0);
+
+  const plotTraces = [];
+  dims.slice(0, 3).forEach((d, i) => {
+    plotTraces.push({
+      x: labels,
+      y: contrib.map(c => c[d] || 0),
+      type: 'bar',
+      name: d,
+      marker: { color: COLORS[i] }
+    });
+  });
+
+  Plotly.newPlot('contrib-plot', plotTraces, {
+    barmode: 'group',
+    plot_bgcolor: 'white',
+    paper_bgcolor: 'white',
+    margin: { l: 60, r: 20, t: 20, b: 100 },
+    xaxis: { tickangle: -45 },
+    yaxis: { title: '寄与度' },
+    legend: { orientation: 'h', y: -0.35, x: 0.5, xanchor: 'center' }
+  }, { responsive: true, displaylogo: false });
+
+  // Table
+  let html = '<thead><tr><th>カテゴリ</th>' + dims.map(d => `<th>${d}</th>`).join('') + '</tr></thead><tbody>';
+  contrib.forEach(c => {
+    const lbl = c.index || c.label || '?';
+    html += `<tr><td>${lbl}</td>` + dims.map(d => `<td>${(c[d] || 0).toFixed(4)}</td>`).join('') + '</tr>';
+  });
+  html += '</tbody>';
+  document.getElementById('contribTable').innerHTML = html;
+}
+
+function renderCoordinates() {
+  const dims = Object.keys(mcaResult.col_points[0]).filter(k => k.startsWith('Dim'));
+
+  // Column coordinates
+  let html = '<thead><tr><th>カテゴリ</th>' + dims.map(d => `<th>${d}</th>`).join('') + '</tr></thead><tbody>';
+  mcaResult.col_points.forEach(p => {
+    html += `<tr><td>${p.label}</td>` + dims.map(d => `<td>${p[d].toFixed(4)}</td>`).join('') + '</tr>';
+  });
+  html += '</tbody>';
+  document.getElementById('colCoordsTable').innerHTML = html;
+
+  // Row coordinates (limit display to first 100)
+  const rowDims = Object.keys(mcaResult.row_points[0]).filter(k => k.startsWith('Dim'));
+  const displayRows = mcaResult.row_points.slice(0, 100);
+  let rhtml = '<thead><tr><th>個体</th>' + rowDims.map(d => `<th>${d}</th>`).join('') + '</tr></thead><tbody>';
+  displayRows.forEach(p => {
+    rhtml += `<tr><td>${p.label}</td>` + rowDims.map(d => `<td>${p[d].toFixed(4)}</td>`).join('') + '</tr>';
+  });
+  if (mcaResult.row_points.length > 100) {
+    rhtml += `<tr><td colspan="${rowDims.length + 1}" style="text-align:center;color:var(--text-muted);">... 他 ${mcaResult.row_points.length - 100} 行 ...</td></tr>`;
+  }
+  rhtml += '</tbody>';
+  document.getElementById('rowCoordsTable').innerHTML = rhtml;
+}
+
+/* ---- Tabs ---- */
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
+  document.getElementById('tab-' + name).classList.add('active');
+  event.target.classList.add('active');
+
+  // Resize plots when switching tabs
+  setTimeout(() => {
+    if (name === 'plot') Plotly.Plots.resize('mca-plot');
+    if (name === 'eigenvalues') Plotly.Plots.resize('eigen-plot');
+    if (name === 'contributions') Plotly.Plots.resize('contrib-plot');
+  }, 50);
+}
+
+/* ---- Helpers ---- */
+function setStatus(msg, type) {
+  const el = document.getElementById('status');
+  el.className = 'status ' + type;
+  el.innerHTML = type === 'loading' ? `<span class="spinner"></span> ${msg}` : msg;
+}
+
+async function loadSample() {
+  const resp = await fetch('/api/sample');
+  const data = await resp.json();
+  document.getElementById('dataInput').value = data.data;
+  document.getElementById('separator').value = 'comma';
+  updateColumnSelector();
+  setStatus('サンプルデータを読み込みました。「分析実行」をクリックしてください。', 'success');
+}
+
+function clearAll() {
+  document.getElementById('dataInput').value = '';
+  document.getElementById('columnSelector').innerHTML = '';
+  document.getElementById('columnSelector').style.display = 'none';
+  document.getElementById('resultsArea').classList.remove('visible');
+  document.getElementById('placeholder').style.display = 'block';
+  document.getElementById('status').className = 'status';
+  mcaResult = null;
+}
+</script>
+
+</body>
+</html>
