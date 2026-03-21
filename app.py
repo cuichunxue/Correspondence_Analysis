@@ -28,59 +28,66 @@ def parse_input_data(text: str, separator: str) -> pd.DataFrame:
         sep=sep,
         engine="python" if sep == r"\s+" else "c",
     )
+    df.columns = [c.strip() for c in df.columns]
     return df
+
+
+def _dim_names(n: int) -> list[str]:
+    return [f"Dim{i+1}" for i in range(n)]
+
+
+def _df_to_points(coords: pd.DataFrame, dims: list[str], labels, extra: dict | None = None) -> list[dict]:
+    """Convert a DataFrame of coordinates to a list of point dicts using vectorised access."""
+    arr = np.round(coords.values, 6)
+    points = []
+    for i in range(len(arr)):
+        point = {"label": labels[i]}
+        if extra:
+            point.update(extra)
+        for j, dim in enumerate(dims):
+            point[dim] = float(arr[i, j])
+        points.append(point)
+    return points
 
 
 def run_mca(df: pd.DataFrame, n_components: int, columns: list[str]) -> dict:
     """Run MCA and return results as JSON-serializable dict."""
-    subset = df[columns].copy()
+    subset = df[columns].astype(str)
 
-    # Convert all columns to string (categorical)
-    for col in subset.columns:
-        subset[col] = subset[col].astype(str)
-
-    n_components = min(n_components, len(subset.columns) - 1, len(subset) - 1)
-    if n_components < 2:
-        n_components = 2
+    max_possible = min(n_components, len(subset.columns) - 1, len(subset) - 1)
+    if max_possible < 2:
+        raise ValueError("データが小さすぎて2次元以上の解析ができません。列数・行数を増やしてください。")
+    n_components = max_possible
 
     mca = prince.MCA(n_components=n_components, random_state=42)
     mca = mca.fit(subset)
 
-    # Row coordinates
+    dims = _dim_names(n_components)
+
     row_coords = mca.row_coordinates(subset)
-    row_coords.columns = [f"Dim{i+1}" for i in range(row_coords.shape[1])]
+    row_coords.columns = dims
 
-    # Column coordinates
     col_coords = mca.column_coordinates(subset)
-    col_coords.columns = [f"Dim{i+1}" for i in range(col_coords.shape[1])]
+    col_coords.columns = dims
 
-    # Eigenvalues and explained inertia
-    eigenvalues = list(mca.eigenvalues_)
-    explained_inertia = list(mca.percentage_of_variance_)
+    eigenvalues = [round(float(v), 6) for v in mca.eigenvalues_]
+    explained_inertia = [round(float(v), 6) for v in mca.percentage_of_variance_]
 
-    # Build row points data
-    row_points = []
-    for i, (idx, row) in enumerate(row_coords.iterrows()):
-        label = str(df.index[i]) if df.index.name else str(i)
-        point = {"label": label, "type": "row"}
-        for dim in row_coords.columns:
-            point[dim] = float(row[dim])
-        row_points.append(point)
+    use_index = bool(df.index.name)
+    row_labels = [str(df.index[i]) if use_index else str(i) for i in range(len(row_coords))]
+    row_points = _df_to_points(row_coords, dims, row_labels, {"type": "row"})
 
-    # Build column (category) points data
-    col_points = []
-    for idx, row in col_coords.iterrows():
-        point = {"label": str(idx), "type": "column"}
-        for dim in col_coords.columns:
-            point[dim] = float(row[dim])
-        col_points.append(point)
+    col_labels = [str(idx) for idx in col_coords.index]
+    col_points = _df_to_points(col_coords, dims, col_labels, {"type": "column"})
 
-    # Contribution of columns
     contributions = None
     try:
         contrib = mca.column_contributions_
-        contrib.columns = [f"Dim{i+1}" for i in range(contrib.shape[1])]
-        contributions = contrib.reset_index().to_dict(orient="records")
+        contrib.columns = dims
+        contrib_labels = [str(idx) for idx in contrib.index]
+        contributions = _df_to_points(contrib, dims, contrib_labels)
+        for entry in contributions:
+            entry["category"] = entry.pop("label")
     except Exception:
         pass
 
@@ -98,14 +105,22 @@ def run_mca(df: pd.DataFrame, n_components: int, columns: list[str]) -> dict:
 def analyze():
     """Analyze data with MCA."""
     try:
-        if "file" in request.files and request.files["file"].filename:
-            file = request.files["file"]
-            separator = request.form.get("separator", "comma")
+        # Handle file upload (multipart form)
+        if request.content_type and "multipart" in request.content_type:
+            file = request.files.get("file")
+            if not file or not file.filename:
+                return jsonify({"error": "ファイルが選択されていません。"}), 400
             text = file.read().decode("utf-8-sig")
+            separator = request.form.get("separator", "comma")
+            columns_raw = request.form.get("columns")
+            n_components_raw = request.form.get("n_components")
         else:
-            data = request.get_json()
+            # Handle JSON body (pasted data)
+            data = request.get_json(silent=True) or {}
             text = data.get("text", "")
             separator = data.get("separator", "comma")
+            columns_raw = data.get("columns")
+            n_components_raw = data.get("n_components")
 
         if not text.strip():
             return jsonify({"error": "データが入力されていません。"}), 400
@@ -117,22 +132,25 @@ def analyze():
         if len(df) < 3:
             return jsonify({"error": "3行以上のデータが必要です。"}), 400
 
-        columns_param = request.form.get("columns") or (
-            data.get("columns") if "data" in dir() else None
-        )
-        if columns_param:
-            columns = json.loads(columns_param) if isinstance(columns_param, str) else columns_param
+        # Determine columns
+        if columns_raw:
+            if isinstance(columns_raw, str):
+                columns = json.loads(columns_raw)
+            else:
+                columns = list(columns_raw)
         else:
             columns = list(df.columns)
 
-        n_components_raw = request.form.get("n_components") or (
-            data.get("n_components") if "data" in dir() else None
-        )
+        # Validate columns exist
+        missing = [c for c in columns if c not in df.columns]
+        if missing:
+            return jsonify({"error": f"存在しない列: {', '.join(missing)}"}), 400
+
         n_components = int(n_components_raw) if n_components_raw else 5
 
         result = run_mca(df, n_components, columns)
         result["columns"] = list(df.columns)
-        result["shape"] = list(df.shape)
+        result["shape"] = [int(df.shape[0]), int(df.shape[1])]
 
         return jsonify(result)
 
