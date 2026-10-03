@@ -466,7 +466,7 @@ function handleFile(file) {
 }
 
 function detectSeparator(text) {
-  const firstLine = text.split('\n')[0];
+  const firstLine = text.trimStart().split('\n')[0];
   if (firstLine.includes('\t')) document.getElementById('separator').value = 'tab';
   else if (firstLine.includes(';')) document.getElementById('separator').value = 'semicolon';
   else document.getElementById('separator').value = 'comma';
@@ -479,26 +479,44 @@ function updateColumnSelector() {
   const badge = document.getElementById('colCount');
   if (!text) { selector.style.display = 'none'; badge.style.display = 'none'; return; }
 
-  const sep = document.getElementById('separator').value;
-  const sepChar = { comma: ',', tab: '\t', semicolon: ';', space: /\s+/ }[sep];
-  const firstLine = text.split('\n')[0];
-  const cols = firstLine.split(sepChar).map(c => c.trim()).filter(Boolean);
+  const cols = parseHeader(text, document.getElementById('separator').value);
 
   selector.innerHTML = '';
   selector.style.display = 'block';
-  cols.forEach(name => {
+  cols.forEach((name, idx) => {
     const lbl = document.createElement('label');
     const cb = document.createElement('input');
     cb.type = 'checkbox';
-    cb.value = name;
+    cb.value = idx;
     cb.checked = true;
     cb.addEventListener('change', updateColCount);
     lbl.appendChild(cb);
-    lbl.appendChild(document.createTextNode(' ' + name));
+    lbl.appendChild(document.createTextNode(' ' + (name || '(列' + (idx + 1) + ')')));
     selector.appendChild(lbl);
   });
   badge.style.display = 'inline-block';
   updateColCount();
+}
+
+/* Split the header line like the server's CSV parser (handles quoted fields). */
+function parseHeader(text, sep) {
+  const firstLine = text.split(/\r?\n/)[0];
+  if (sep === 'space') return firstLine.trim().split(/\s+/);
+  const delim = { comma: ',', tab: '\t', semicolon: ';' }[sep] || ',';
+  const cols = [];
+  let cur = '', inQuotes = false;
+  for (let i = 0; i < firstLine.length; i++) {
+    const ch = firstLine[i];
+    if (inQuotes) {
+      if (ch === '"' && firstLine[i + 1] === '"') { cur += '"'; i++; }
+      else if (ch === '"') inQuotes = false;
+      else cur += ch;
+    } else if (ch === '"') inQuotes = true;
+    else if (ch === delim) { cols.push(cur.trim()); cur = ''; }
+    else cur += ch;
+  }
+  cols.push(cur.trim());
+  return cols;
 }
 
 function updateColCount() {
@@ -511,6 +529,9 @@ document.getElementById('dataInput').addEventListener('input', () => {
   clearTimeout(window._colTimer);
   window._colTimer = setTimeout(updateColumnSelector, 400);
 });
+document.getElementById('dataInput').addEventListener('paste', () => {
+  setTimeout(() => detectSeparator(document.getElementById('dataInput').value), 0);
+});
 document.getElementById('separator').addEventListener('change', updateColumnSelector);
 
 /* ---- Analyze ---- */
@@ -522,9 +543,14 @@ async function analyze() {
   const nComponents = parseInt(document.getElementById('nComponents').value) || 5;
 
   const checkboxes = document.querySelectorAll('#columnSelector input[type="checkbox"]');
-  let columns = [];
-  checkboxes.forEach(cb => { if (cb.checked) columns.push(cb.value); });
-  if (columns.length === 0) columns = null;
+  const columnIndices = [];
+  checkboxes.forEach(cb => { if (cb.checked) columnIndices.push(parseInt(cb.value, 10)); });
+  if (checkboxes.length && columnIndices.length < 2) {
+    setStatus(checkboxes.length < 2
+      ? '列が1列しか認識されません。区切り文字を確認してください。'
+      : '分析する列を2列以上選択してください。', 'error');
+    return;
+  }
 
   const btn = document.getElementById('analyzeBtn');
   btn.disabled = true;
@@ -535,13 +561,20 @@ async function analyze() {
     const resp = await fetch('/api/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, separator, n_components: nComponents, columns })
+      body: JSON.stringify({
+        text, separator, n_components: nComponents,
+        column_indices: columnIndices.length === checkboxes.length ? null : columnIndices
+      })
     });
-    const data = await resp.json();
-    if (data.error) { setStatus(data.error, 'error'); return; }
+    let data;
+    try { data = await resp.json(); }
+    catch (_) { setStatus('サーバーエラー (HTTP ' + resp.status + ')', 'error'); return; }
+    if (!resp.ok || data.error) { setStatus(data.error || ('HTTP ' + resp.status), 'error'); return; }
 
     mcaResult = data;
-    setStatus(data.shape[0] + '行 x ' + data.shape[1] + '列, ' + data.n_components + '次元で解析完了', 'success');
+    let msg = data.shape[0] + '行 x ' + data.shape[1] + '列, ' + data.n_components + '次元で解析完了';
+    if (data.warnings && data.warnings.length) msg += '\n' + data.warnings.join('\n');
+    setStatus(msg, 'success');
     document.getElementById('resultInfo').textContent = data.shape[0] + '行 x ' + data.shape[1] + '列';
     showResults();
   } catch (e) {
@@ -586,53 +619,46 @@ function updatePlot() {
 
   const showRows = document.getElementById('toggleRows').classList.contains('active');
   const showCols = document.getElementById('toggleCols').classList.contains('active');
+  const axisLabel = '<br>' + dx + ': %{x:.4f}<br>' + dy + ': %{y:.4f}';
 
-  if (showRows && mcaResult.row_points.length > 0) {
+  const rows = mcaResult.rows;
+  if (showRows && rows.coords.length > 0) {
     traces.push({
-      x: mcaResult.row_points.map(p => p[dx]),
-      y: mcaResult.row_points.map(p => p[dy]),
-      text: mcaResult.row_points.map(p => p.label),
+      x: rows.coords.map(c => c[dxIdx]),
+      y: rows.coords.map(c => c[dyIdx]),
+      text: rows.labels,
       mode: 'markers',
-      type: 'scatter',
+      // WebGL keeps large point clouds responsive; SVG is crisper for small ones.
+      type: rows.coords.length > 1000 ? 'scattergl' : 'scatter',
       name: '個体',
       marker: { size: 7, color: '#94a3b8', opacity: 0.5, line: { width: 0.5, color: '#64748b' } },
-      hovertemplate: '<b>%{text}</b><br>%{xaxis.title.text}: %{x:.4f}<br>%{yaxis.title.text}: %{y:.4f}<extra>個体</extra>'
+      hovertemplate: '<b>個体 %{text}</b>' + axisLabel + '<extra></extra>'
     });
   }
 
-  if (showCols && mcaResult.col_points.length > 0) {
-    const groups = {};
-    mcaResult.col_points.forEach(p => {
-      const parts = p.label.split('_');
-      let variable;
-      if (p.label.includes('__')) {
-        variable = p.label.substring(0, p.label.indexOf('__'));
-      } else if (parts.length > 1) {
-        variable = parts[0];
-      } else {
-        variable = 'category';
-      }
-      if (!groups[variable]) groups[variable] = [];
-      groups[variable].push(p);
+  const cats = mcaResult.categories;
+  if (showCols && cats.coords.length > 0) {
+    const groups = new Map();
+    cats.variables.forEach((v, i) => {
+      if (!groups.has(v)) groups.set(v, []);
+      groups.get(v).push(i);
     });
 
-    Object.entries(groups).forEach(([variable, points], i) => {
-      const color = COLORS[i % COLORS.length];
+    let gi = 0;
+    groups.forEach((idxs, variable) => {
+      const color = COLORS[gi++ % COLORS.length];
       traces.push({
-        x: points.map(p => p[dx]),
-        y: points.map(p => p[dy]),
-        text: points.map(p => {
-          if (p.label.includes('__')) return p.label.split('__').pop();
-          return p.label;
-        }),
-        customdata: points.map(p => p.label),
+        x: idxs.map(i => cats.coords[i][dxIdx]),
+        y: idxs.map(i => cats.coords[i][dyIdx]),
+        text: idxs.map(i => escapeHtml(cats.values[i])),
+        customdata: idxs.map(i => escapeHtml(cats.labels[i])),
         mode: 'markers+text',
         type: 'scatter',
-        name: variable,
+        name: escapeHtml(variable),
         marker: { size: 13, color: color, symbol: 'diamond', line: { width: 1.5, color: 'white' } },
         textposition: 'top center',
         textfont: { size: 11, color: color, family: '-apple-system, sans-serif' },
-        hovertemplate: '<b>%{customdata}</b><br>%{xaxis.title.text}: %{x:.4f}<br>%{yaxis.title.text}: %{y:.4f}<extra>' + escapeHtml(variable) + '</extra>'
+        hovertemplate: '<b>%{customdata}</b>' + axisLabel + '<extra></extra>'
       });
     });
   }
@@ -676,8 +702,7 @@ function toggleLayer(layer) {
 function renderEigenvalues() {
   const eigen = mcaResult.eigenvalues;
   const inertia = mcaResult.explained_inertia;
-  const cumInertia = [];
-  inertia.forEach((v, i) => cumInertia.push((i > 0 ? cumInertia[i-1] : 0) + v));
+  const cumInertia = mcaResult.cumulative_inertia;
 
   Plotly.newPlot('eigen-plot', [
     {
@@ -713,22 +738,14 @@ function renderEigenvalues() {
 }
 
 function renderContributions() {
-  if (!mcaResult.contributions || mcaResult.contributions.length === 0) {
-    document.getElementById('contribTable').innerHTML = '<tbody><tr><td>寄与度データなし</td></tr></tbody>';
-    return;
-  }
+  const cats = mcaResult.categories;
+  const dims = mcaResult.dims;
+  const labels = cats.labels.map(escapeHtml);
 
-  const contrib = mcaResult.contributions;
-  const dims = Object.keys(contrib[0]).filter(k => k.startsWith('Dim'));
-  const labels = contrib.map(c => c.category || '?');
-
-  const plotTraces = [];
-  dims.slice(0, 3).forEach((d, i) => {
-    plotTraces.push({
-      x: labels, y: contrib.map(c => c[d] || 0),
-      type: 'bar', name: d, marker: { color: COLORS[i] }
-    });
-  });
+  const plotTraces = dims.slice(0, 3).map((d, j) => ({
+    x: labels, y: cats.contributions.map(c => c[j]),
+    type: 'bar', name: d, marker: { color: COLORS[j] }
+  }));
 
   Plotly.newPlot('contrib-plot', plotTraces, {
     barmode: 'group',
@@ -739,30 +756,26 @@ function renderContributions() {
     legend: { orientation: 'h', y: -0.4, x: 0.5, xanchor: 'center' }
   }, { responsive: true, displaylogo: false });
 
-  let html = '<thead><tr><th>カテゴリ</th>' + dims.map(d => '<th>' + d + '</th>').join('') + '</tr></thead><tbody>';
-  contrib.forEach(c => {
-    html += '<tr><td>' + escapeHtml(c.category || '?') + '</td>' + dims.map(d => '<td>' + (c[d] || 0).toFixed(4) + '</td>').join('') + '</tr>';
-  });
-  document.getElementById('contribTable').innerHTML = html + '</tbody>';
+  document.getElementById('contribTable').innerHTML = buildMatrixTable('カテゴリ', cats.labels, cats.contributions, dims);
 }
 
-function buildCoordsTable(points, header, maxRows) {
-  const dims = Object.keys(points[0]).filter(k => k.startsWith('Dim'));
-  const display = maxRows ? points.slice(0, maxRows) : points;
-  let html = '<thead><tr><th>' + escapeHtml(header) + '</th>' + dims.map(d => '<th>' + d + '</th>').join('') + '</tr></thead><tbody>';
-  display.forEach(p => {
-    html += '<tr><td>' + escapeHtml(p.label) + '</td>' + dims.map(d => '<td>' + p[d].toFixed(4) + '</td>').join('') + '</tr>';
-  });
-  if (maxRows && points.length > maxRows) {
-    html += '<tr><td colspan="' + (dims.length + 1) + '" style="text-align:center;color:var(--text-muted);font-style:italic;">... 他 ' + (points.length - maxRows) + ' 行 ...</td></tr>';
+function buildMatrixTable(header, labels, matrix, dims, maxRows) {
+  const n = maxRows ? Math.min(maxRows, labels.length) : labels.length;
+  const parts = ['<thead><tr><th>' + escapeHtml(header) + '</th>' + dims.map(d => '<th>' + d + '</th>').join('') + '</tr></thead><tbody>'];
+  for (let i = 0; i < n; i++) {
+    parts.push('<tr><td>' + escapeHtml(labels[i]) + '</td>' + matrix[i].map(v => '<td>' + v.toFixed(4) + '</td>').join('') + '</tr>');
   }
-  return html + '</tbody>';
+  if (n < labels.length) {
+    parts.push('<tr><td colspan="' + (dims.length + 1) + '" style="text-align:center;color:var(--text-muted);font-style:italic;">... 他 ' + (labels.length - n) + ' 行 ...</td></tr>');
+  }
+  parts.push('</tbody>');
+  return parts.join('');
 }
 
 function renderCoordinates() {
-  if (!mcaResult.col_points.length) return;
-  document.getElementById('colCoordsTable').innerHTML = buildCoordsTable(mcaResult.col_points, 'カテゴリ');
-  document.getElementById('rowCoordsTable').innerHTML = buildCoordsTable(mcaResult.row_points, '個体', 200);
+  const dims = mcaResult.dims;
+  document.getElementById('colCoordsTable').innerHTML = buildMatrixTable('カテゴリ', mcaResult.categories.labels, mcaResult.categories.coords, dims);
+  document.getElementById('rowCoordsTable').innerHTML = buildMatrixTable('個体', mcaResult.rows.labels, mcaResult.rows.coords, dims, 200);
 }
 
 /* ---- Helpers ---- */
@@ -775,7 +788,8 @@ function escapeHtml(s) {
 function setStatus(msg, type) {
   const el = document.getElementById('status');
   el.className = 'status ' + type;
-  el.innerHTML = type === 'loading' ? '<span class="spinner"></span> ' + escapeHtml(msg) : escapeHtml(msg);
+  const body = escapeHtml(msg).replace(/\n/g, '<br>');
+  el.innerHTML = type === 'loading' ? '<span class="spinner"></span> ' + body : body;
 }
 
 async function loadSample() {
@@ -799,6 +813,8 @@ function clearAll() {
   document.getElementById('resultsArea').classList.remove('visible');
   document.getElementById('placeholder').style.display = 'block';
   document.getElementById('status').className = 'status';
+  ['mca-plot', 'eigen-plot', 'contrib-plot'].forEach(id => Plotly.purge(id));
+  _renderedTabs.clear();
   mcaResult = null;
 }
 

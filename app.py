@@ -1,16 +1,34 @@
 """Multiple Correspondence Analysis (MCA) Web Application."""
 
+import csv
 import io
 import json
-import traceback
+import logging
+import os
+import warnings
 
 import numpy as np
 import pandas as pd
-import prince
 from flask import Flask, jsonify, render_template, request
+from scipy import linalg, sparse
+from werkzeug.exceptions import HTTPException
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50MB
+app.json.sort_keys = False
+
+logger = logging.getLogger(__name__)
+
+SEPARATORS = {"tab": "\t", "comma": ",", "semicolon": ";", "space": r"\s+"}
+MISSING_LABEL = "(欠損)"
+MAX_COMPONENTS = 50
+# The Burt matrix is K x K and dense, so cap K to keep memory/time bounded.
+MAX_CATEGORIES = 3000
+EIGEN_TOL = 1e-10
+
+
+class InputError(ValueError):
+    """An error caused by user input; its message is safe to show to the user."""
 
 
 @app.route("/")
@@ -18,145 +36,279 @@ def index():
     return render_template("index.html")
 
 
+def decode_bytes(raw: bytes) -> str:
+    """Decode uploaded bytes, falling back to CP932 (Shift_JIS) for Excel-exported CSVs."""
+    for encoding in ("utf-8-sig", "cp932"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise InputError("文字コードを判別できません。UTF-8 または Shift_JIS で保存してください。")
+
+
 def parse_input_data(text: str, separator: str) -> pd.DataFrame:
-    """Parse pasted text or CSV content into a DataFrame."""
-    sep_map = {"tab": "\t", "comma": ",", "semicolon": ";", "space": r"\s+"}
-    sep = sep_map.get(separator, ",")
+    """Parse pasted text or CSV content into a DataFrame of stripped strings."""
+    sep = SEPARATORS.get(separator, ",")
+    try:
+        with warnings.catch_warnings():
+            # With index_col=False pandas only *warns* and drops extra fields; make it fatal.
+            warnings.simplefilter("error", pd.errors.ParserWarning)
+            df = pd.read_csv(
+                io.StringIO(text.strip()),
+                sep=sep,
+                engine="python" if sep == r"\s+" else "c",
+                dtype=str,
+                keep_default_na=False,
+                index_col=False,
+                skip_blank_lines=True,
+            )
+    except (pd.errors.ParserError, pd.errors.ParserWarning) as e:
+        raise InputError(f"データの形式が不正です（ヘッダーより列数が多い行があります）: {e}") from e
+    except pd.errors.EmptyDataError as e:
+        raise InputError("データが空です。") from e
+    except csv.Error as e:
+        raise InputError(f"データの形式が不正です: {e}") from e
 
-    df = pd.read_csv(
-        io.StringIO(text.strip()),
-        sep=sep,
-        engine="python" if sep == r"\s+" else "c",
-    )
-    df.columns = [c.strip() for c in df.columns]
-    return df
+    df.columns = [str(c).strip() for c in df.columns]
+    # Short rows come back as NaN even with keep_default_na=False; treat them as empty cells.
+    return df.fillna("").apply(lambda s: s.str.strip())
 
 
-def _dim_names(n: int) -> list[str]:
-    return [f"Dim{i+1}" for i in range(n)]
+def _parse_n_components(raw) -> int:
+    if raw is None or raw == "":
+        return 5
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError, OverflowError):
+        raise InputError("次元数は整数で指定してください。")
+    if value < 2:
+        raise InputError("次元数は2以上を指定してください。")
+    return min(value, MAX_COMPONENTS)
 
 
-def _df_to_points(coords: pd.DataFrame, dims: list[str], labels, extra: dict | None = None) -> list[dict]:
-    """Convert a DataFrame of coordinates to a list of point dicts using vectorised access."""
-    arr = np.round(coords.values, 6)
-    points = []
-    for i in range(len(arr)):
-        point = {"label": labels[i]}
-        if extra:
-            point.update(extra)
-        for j, dim in enumerate(dims):
-            point[dim] = float(arr[i, j])
-        points.append(point)
-    return points
+def _resolve_columns(df: pd.DataFrame, columns_raw, indices_raw) -> list[str]:
+    """Resolve selected columns from indices (preferred) or names; dedupe, keep order."""
+    all_cols = list(df.columns)
+
+    def load(raw):
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError:
+                raise InputError("列指定の形式が不正です。")
+        if not isinstance(raw, list):
+            raise InputError("列指定はリストで指定してください。")
+        return raw
+
+    if indices_raw not in (None, "", []):
+        indices = load(indices_raw)
+        if not all(isinstance(i, int) and not isinstance(i, bool) for i in indices):
+            raise InputError("列番号は整数で指定してください。")
+        bad = [i for i in indices if not 0 <= i < len(all_cols)]
+        if bad:
+            raise InputError(
+                f"列番号が範囲外です: {bad}（データは{len(all_cols)}列）。区切り文字を確認してください。"
+            )
+        selected = [all_cols[i] for i in indices]
+    elif columns_raw not in (None, "", []):
+        names = load(columns_raw)
+        if not all(isinstance(c, str) for c in names):
+            raise InputError("列名は文字列で指定してください。")
+        names = [c.strip() for c in names]
+        missing = [c for c in names if c not in all_cols]
+        if missing:
+            raise InputError(f"存在しない列: {', '.join(missing)}")
+        selected = names
+    else:
+        selected = all_cols
+
+    return list(dict.fromkeys(selected))
+
+
+def _build_indicator(subset: pd.DataFrame):
+    """Return the sparse indicator matrix Z plus per-category variable/value metadata."""
+    n, n_vars = subset.shape
+    codes, variables, values, offset = [], [], [], 0
+    for col in subset.columns:
+        cat = pd.Categorical(subset[col])
+        codes.append(cat.codes.astype(np.int64) + offset)
+        variables.extend([col] * len(cat.categories))
+        values.extend(str(v) for v in cat.categories)
+        offset += len(cat.categories)
+    cols = np.concatenate(codes)
+    rows = np.tile(np.arange(n), n_vars)
+    z = sparse.csr_matrix((np.ones(len(cols)), (rows, cols)), shape=(n, offset))
+    return z, variables, values
 
 
 def run_mca(df: pd.DataFrame, n_components: int, columns: list[str]) -> dict:
-    """Run MCA and return results as JSON-serializable dict."""
-    subset = df[columns].astype(str)
+    """Run an exact MCA via eigendecomposition of the Burt matrix.
 
-    max_possible = min(n_components, len(subset.columns) - 1, len(subset) - 1)
-    if max_possible < 2:
-        raise ValueError("データが小さすぎて2次元以上の解析ができません。列数・行数を増やしてください。")
-    n_components = max_possible
+    With indicator matrix Z (n x K), J variables and column masses c = colsum(Z) / (nJ),
+    the principal inertias are the eigenvalues of
+        M = D_c^-1/2 (Z'Z / (nJ^2)) D_c^-1/2 - sqrt(c) sqrt(c)'.
+    Column principal coordinates are G = D_c^-1/2 V L^1/2 and row principal coordinates
+    are F = (Z / J) D_c^-1/2 V (the trivial direction sqrt(c) is orthogonal to V).
+    """
+    warnings = []
+    subset = df[columns].replace("", MISSING_LABEL)
 
-    mca = prince.MCA(n_components=n_components, random_state=42)
-    mca = mca.fit(subset)
+    n_missing = int((subset == MISSING_LABEL).to_numpy().sum())
+    if n_missing:
+        warnings.append(f"欠損セル{n_missing}個を「{MISSING_LABEL}」カテゴリとして扱いました。")
 
-    dims = _dim_names(n_components)
+    nunique = subset.nunique()
+    constant = [c for c in subset.columns if nunique[c] < 2]
+    if constant:
+        warnings.append(f"値が1種類しかない列を除外しました: {', '.join(constant)}")
+        subset = subset.drop(columns=constant)
 
-    row_coords = mca.row_coordinates(subset)
-    row_coords.columns = dims
+    n, n_vars = subset.shape
+    if n_vars < 2:
+        raise InputError("2種類以上の値を持つ列が2列以上必要です。")
 
-    col_coords = mca.column_coordinates(subset)
-    col_coords.columns = dims
+    n_categories = int(nunique[subset.columns].sum())
+    if n_categories > MAX_CATEGORIES:
+        worst = nunique[subset.columns].sort_values(ascending=False).head(3)
+        detail = ", ".join(f"{c}({v})" for c, v in worst.items())
+        raise InputError(
+            f"カテゴリ数が多すぎます（{n_categories} > {MAX_CATEGORIES}）。"
+            f"ID列など値の種類が多い列を除外してください。多い列: {detail}"
+        )
 
-    eigenvalues = [round(float(v), 6) for v in mca.eigenvalues_]
-    explained_inertia = [round(float(v), 6) for v in mca.percentage_of_variance_]
+    z, variables, values = _build_indicator(subset)
+    col_sums = np.asarray(z.sum(axis=0)).ravel()
+    masses = col_sums / (n * n_vars)
+    inv_sqrt_m = 1.0 / np.sqrt(masses)
 
-    use_index = bool(df.index.name)
-    row_labels = [str(df.index[i]) if use_index else str(i) for i in range(len(row_coords))]
-    row_points = _df_to_points(row_coords, dims, row_labels, {"type": "row"})
+    # Scale the sparse indicator before forming the Burt matrix to avoid dense K x K temporaries.
+    z_scaled = z @ sparse.diags(inv_sqrt_m / (n_vars * np.sqrt(n)))
+    m = (z_scaled.T @ z_scaled).toarray()
+    sqrt_m = np.sqrt(masses)
+    m -= sqrt_m[:, None] * sqrt_m[None, :]
 
-    col_labels = [str(idx) for idx in col_coords.index]
-    col_points = _df_to_points(col_coords, dims, col_labels, {"type": "column"})
+    # Only the leading eigenpairs are needed; MCA has at most K - J non-trivial axes.
+    n_components = min(n_components, n_categories - n_vars, n - 1)
+    k = max(n_components, 1)
+    eigvals, eigvecs = linalg.eigh(
+        m, subset_by_index=[n_categories - k, n_categories - 1], overwrite_a=True, check_finite=False
+    )
+    eigvals, eigvecs = eigvals[::-1], eigvecs[:, ::-1]
 
-    contributions = None
-    try:
-        contrib = mca.column_contributions_
-        contrib.columns = dims
-        contrib_labels = [str(idx) for idx in contrib.index]
-        contributions = _df_to_points(contrib, dims, contrib_labels)
-        for entry in contributions:
-            entry["category"] = entry.pop("label")
-    except Exception:
-        pass
+    n_components = int((eigvals > EIGEN_TOL).sum())
+    if n_components < 2:
+        raise InputError("データの多様性が不足しており、2次元以上の解析ができません。行数やカテゴリを増やしてください。")
+
+    eigvals = eigvals[:n_components]
+    eigvecs = eigvecs[:, :n_components]
+    # Deterministic sign: largest-magnitude loading of each axis is positive.
+    signs = np.sign(eigvecs[np.abs(eigvecs).argmax(axis=0), np.arange(n_components)])
+    eigvecs = eigvecs * np.where(signs == 0, 1, signs)
+
+    std_cols = eigvecs * inv_sqrt_m[:, None]
+    col_coords = std_cols * np.sqrt(eigvals)
+    row_coords = np.asarray(z @ std_cols) / n_vars
+    contributions = masses[:, None] * col_coords**2 / eigvals
+
+    total_inertia = n_categories / n_vars - 1
+    explained = eigvals / total_inertia * 100
+
+    def as_list(arr):
+        return np.round(np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0), 6).tolist()
 
     return {
-        "row_points": row_points,
-        "col_points": col_points,
-        "eigenvalues": eigenvalues,
-        "explained_inertia": explained_inertia,
+        "dims": [f"Dim{i + 1}" for i in range(n_components)],
         "n_components": n_components,
-        "contributions": contributions,
+        "eigenvalues": as_list(eigvals),
+        "explained_inertia": as_list(explained),
+        "cumulative_inertia": as_list(np.cumsum(explained)),
+        "total_inertia": round(float(total_inertia), 6),
+        "rows": {
+            "labels": [str(i + 1) for i in range(n)],
+            "coords": as_list(row_coords),
+        },
+        "categories": {
+            "labels": [f"{var}: {val}" for var, val in zip(variables, values)],
+            "variables": variables,
+            "values": values,
+            "coords": as_list(col_coords),
+            "contributions": as_list(contributions),
+        },
+        "used_columns": list(subset.columns),
+        "warnings": warnings,
     }
+
+
+def _read_request():
+    """Extract (text, separator, columns, column_indices, n_components) from the request."""
+    if request.files or (request.content_type or "").startswith("multipart/"):
+        file = request.files.get("file")
+        if not file or not file.filename:
+            raise InputError("ファイルが選択されていません。")
+        form = request.form
+        return (
+            decode_bytes(file.read()),
+            form.get("separator", "comma"),
+            form.get("columns"),
+            form.get("column_indices"),
+            form.get("n_components"),
+        )
+
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise InputError("リクエストの形式が不正です。")
+    text = data.get("text", "")
+    if not isinstance(text, str):
+        raise InputError("データはテキストで送信してください。")
+    return (
+        text,
+        data.get("separator", "comma"),
+        data.get("columns"),
+        data.get("column_indices"),
+        data.get("n_components"),
+    )
 
 
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
     """Analyze data with MCA."""
     try:
-        # Handle file upload (multipart form)
-        if request.content_type and "multipart" in request.content_type:
-            file = request.files.get("file")
-            if not file or not file.filename:
-                return jsonify({"error": "ファイルが選択されていません。"}), 400
-            text = file.read().decode("utf-8-sig")
-            separator = request.form.get("separator", "comma")
-            columns_raw = request.form.get("columns")
-            n_components_raw = request.form.get("n_components")
-        else:
-            # Handle JSON body (pasted data)
-            data = request.get_json(silent=True) or {}
-            text = data.get("text", "")
-            separator = data.get("separator", "comma")
-            columns_raw = data.get("columns")
-            n_components_raw = data.get("n_components")
-
+        text, separator, columns_raw, indices_raw, n_components_raw = _read_request()
         if not text.strip():
-            return jsonify({"error": "データが入力されていません。"}), 400
+            raise InputError("データが入力されていません。")
 
+        n_components = _parse_n_components(n_components_raw)
         df = parse_input_data(text, separator)
 
         if len(df.columns) < 2:
-            return jsonify({"error": "2列以上のデータが必要です。"}), 400
+            raise InputError("2列以上のデータが必要です。区切り文字を確認してください。")
         if len(df) < 3:
-            return jsonify({"error": "3行以上のデータが必要です。"}), 400
+            raise InputError("3行以上のデータが必要です。")
 
-        # Determine columns
-        if columns_raw:
-            if isinstance(columns_raw, str):
-                columns = json.loads(columns_raw)
-            else:
-                columns = list(columns_raw)
-        else:
-            columns = list(df.columns)
-
-        # Validate columns exist
-        missing = [c for c in columns if c not in df.columns]
-        if missing:
-            return jsonify({"error": f"存在しない列: {', '.join(missing)}"}), 400
-
-        n_components = int(n_components_raw) if n_components_raw else 5
+        columns = _resolve_columns(df, columns_raw, indices_raw)
+        if len(columns) < 2:
+            raise InputError("分析する列を2列以上選択してください。")
 
         result = run_mca(df, n_components, columns)
         result["columns"] = list(df.columns)
         result["shape"] = [int(df.shape[0]), int(df.shape[1])]
-
         return jsonify(result)
 
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({"error": f"解析エラー: {str(e)}"}), 400
+    except InputError as e:
+        return jsonify({"error": str(e)}), 400
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Unexpected error during analysis")
+        return jsonify({"error": "解析中に予期しないエラーが発生しました。"}), 500
+
+
+@app.errorhandler(413)
+def too_large(_e):
+    limit_mb = app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
+    return jsonify({"error": f"データが大きすぎます（上限 {limit_mb}MB）。"}), 413
 
 
 @app.route("/api/sample", methods=["GET"])
@@ -187,4 +339,8 @@ def sample_data():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    app.run(
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "5000")),
+    )

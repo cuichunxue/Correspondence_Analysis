@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=7.0
+# Reference implementation used to cross-check numerical results (tests skip if absent).
+prince>=0.13
